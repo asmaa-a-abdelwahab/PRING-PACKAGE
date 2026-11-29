@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pring"
-version = "0.2.0"
+version = "0.2.1"
 description = "PubChem RDF Interaction Knowledge Graph Builder for Neo4j and GCN-ready compound-target modeling data."
 readme = "README.md"
 requires-python = ">=3.10"

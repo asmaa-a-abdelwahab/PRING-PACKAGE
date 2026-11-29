@@ -10,7 +10,7 @@ supervised-pair, and candidate-pair hashes. `split_registry_id` includes every
 supervised pair assignment rather than only aggregate split counts.
 
 Endpoint supervision uses the versioned
-`pring-endpoint-activity-v3-endpoint-aware` policy. Numeric threshold labels
+`pring-endpoint-activity-v4-source-inactive-precedence` policy. Numeric threshold labels
 require a declared threshold and are restricted to IC50, Ki, Kd, EC50, and
 AC50. Endpoint identity is never erased: a common threshold is a binary-task
 harmonization choice, not evidence that these observables have identical
@@ -102,3 +102,22 @@ graph/ml/modeling/modeling_stage_manifest.json
 ```
 
 This records row counts, file locations, label semantics, and leakage-control notes.
+
+## Scientific-safeguard exports (November 2026)
+
+For a **supervised, inductive CYP classification benchmark**, use the new
+`compound_target_predictors.csv` with its separate, row-aligned
+`compound_target_predictors_metadata.csv` for labels and split groups. Do not
+feed the full evidence-rich pair CSV directly into a classifier: endpoint
+counts and potency are the ingredients used to construct the label.
+
+`attribution_exclusions.csv` records ambiguous compound and target mappings,
+`classification_readiness.json` provides per-target and per-split binary
+readiness, and `predictor_feature_manifest.json` registers the chemistry-only
+allowlist, missingness masks, train-only imputation and fingerprint policy.
+The raw `node_features_compound.csv` retains similarity degree for audit, but
+inductive normalized/model-matrix/tensor exports omit full-graph similarity
+features. Incompatible hashed-SMILES/Morgan bit vectors are **never combined**.
+
+Read [Scientific Label and Modeling Integrity](SCIENTIFIC_LABEL_AND_MODELING_INTEGRITY.md)
+for interpretation, exclusions, versioned label precedence and acceptance gates.

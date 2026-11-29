@@ -22,6 +22,18 @@ import, module entry point, and CLI remain `pring` for backward compatibility.
 New run manifests identify the repository, package version, runtime, content
 hash, dataset/split registry, and leakage-control policy.
 
+**Scientific benchmarking safeguards (2026-11-29):** endpoint/CYP and chemical
+mapping ambiguities abstain instead of creating training labels; the
+`graph/ml/attribution_exclusions.csv` report preserves rejection reasons.
+Separate `graph/ml/compound_target_predictors.csv` (numeric model X) and
+`graph/ml/compound_target_predictors_metadata.csv` (labels/IDs/splits) avoid
+learning the label from its supporting evidence. The explicit v4 endpoint label
+precedence, strict Morgan representation check, and per-CYP classification
+gates are documented in
+[Scientific Label and Modeling Integrity](docs/SCIENTIFIC_LABEL_AND_MODELING_INTEGRITY.md).
+A successful extraction or export does **not** certify thesis/paper benchmark
+validity; examine the generated readiness reports before training.
+
 The cross-repository production, thesis, and publication gates are maintained
 in `PRING-APP/docs/REMEDIATION_AND_RELEASE_GATES.md`.
 

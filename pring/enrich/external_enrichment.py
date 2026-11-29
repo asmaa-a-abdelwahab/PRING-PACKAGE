@@ -792,7 +792,8 @@ def _molgraph_rows(client: HttpClient, compound: Dict[str, Any], *, max_records:
     Earlier versions considered InChIKey alone sufficient and therefore wrote
     MolGraph rows with zero SMILES coverage. RDKit Morgan fingerprints are used
     when RDKit is installed; otherwise a deterministic hashed SMILES n-gram
-    fallback is emitted so the GCN export still has stable bit features.
+    fallback is deliberately NOT written: Morgan bits and hashed text bits are
+    different feature spaces and must never share ``fp_*`` column names.
     """
     cid = _as_int(compound.get("cid"))
     if cid is None:
@@ -891,38 +892,45 @@ def _formula_features(formula: Any) -> Dict[str, Any]:
 
 
 def _fingerprint_features(smiles: Optional[str], *, n_bits: int = 256) -> Dict[str, Any]:
-    """Build RDKit Morgan fingerprints, with deterministic fallback bits."""
+    """Generate a single, scientifically defined RDKit Morgan bit space.
+
+    RDKit missing or invalid structures yield unavailable features, not
+    surrogate hashed-SMILES values masquerading as Morgan fingerprint bits.
+    """
+    base: Dict[str, Any] = {
+        "fingerprint_available": False,
+        "fingerprint_method": "missing_smiles" if not smiles else "unavailable",
+        "fingerprint_nbits": int(n_bits),
+        "fingerprint_radius": 2,
+        "fingerprint_on_bits": 0,
+    }
     if not smiles:
-        return {"fingerprint_available": False, "fingerprint_method": "missing_smiles", "fingerprint_nbits": n_bits, "fingerprint_on_bits": 0}
+        return base
     try:
         from rdkit import Chem  # type: ignore
         from rdkit.Chem import AllChem  # type: ignore
-
+    except ImportError:
+        base["fingerprint_method"] = "rdkit_not_installed"
+        return base
+    try:
         mol = Chem.MolFromSmiles(smiles)
         if mol is None:
-            raise ValueError("RDKit could not parse SMILES")
+            base["fingerprint_method"] = "invalid_smiles"
+            return base
         fp = AllChem.GetMorganFingerprintAsBitVect(mol, radius=2, nBits=int(n_bits))
         bits = [int(x) for x in fp.ToBitString()]
-        method = "rdkit_morgan_radius2"
-    except Exception:
-        bits = [0] * int(n_bits)
-        padded = f"^{smiles}$"
-        tokens = set()
-        for n in (2, 3, 4):
-            tokens.update(padded[i : i + n] for i in range(max(0, len(padded) - n + 1)))
-        for token in tokens:
-            idx = int(hashlib.sha1(token.encode("utf-8")).hexdigest()[:8], 16) % int(n_bits)
-            bits[idx] = 1
-        method = "hashed_smiles_ngram_fallback"
-    out: Dict[str, Any] = {
+    except (ValueError, RuntimeError, TypeError):
+        base["fingerprint_method"] = "rdkit_fingerprint_error"
+        return base
+    base.update({
         "fingerprint_available": True,
-        "fingerprint_method": method,
-        "fingerprint_nbits": int(n_bits),
+        "fingerprint_method": "rdkit_morgan_radius2",
         "fingerprint_on_bits": sum(bits),
-    }
+    })
     for i, bit in enumerate(bits):
-        out[f"fp_{i}"] = bit
-    return out
+        base[f"fp_{i}"] = bit
+    return base
+
 
 def _chembl_rows(client: HttpClient, compound: Dict[str, Any], *, max_records: Optional[int]) -> Iterator[Dict[str, Any]]:
     inchikey = compound.get("inchikey") or compound.get("InChIKey")

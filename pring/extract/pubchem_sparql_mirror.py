@@ -826,11 +826,15 @@ SELECT DISTINCT ?mg WHERE {{
         seen_ba: Set[int] = set()
         seen_mg: Set[str] = set()
         seen_ep: Set[str] = set()
+        endpoint_metadata_seen: Dict[str, Dict[str, Any]] = {}
+        endpoint_paths_seen: Set[Tuple[str, str, Optional[int]]] = set()
+        metadata_conflict_endpoints: Set[str] = set()
         seen_ref: Set[str] = set()
 
         failed_chunks = 0
         failed_measuregroups = 0
         evidence_queries = 0
+        early_stopped = False
         cfg = getattr(self.client, "cfg", SparqlConfig())
 
         log.info(
@@ -847,6 +851,7 @@ SELECT DISTINCT ?mg WHERE {{
                     "SPARQL max evidence query limit reached (%s). Stopping evidence expansion early.",
                     cfg.max_evidence_queries,
                 )
+                early_stopped = True
                 break
             evidence_queries += 1
 
@@ -991,20 +996,47 @@ SELECT DISTINCT ?mg WHERE {{
                 ep_term = iri_to_term(v("endpoint") or "")
                 if ep_term:
                     ep_id = _term_id(ep_term)
-                    if ep_id not in seen_ep:
+                    endpoint_data = {
+                        "endpoint_id": ep_id,
+                        "endpoint_term": ep_term,
+                        "mg_id": _term_id(mg_term) if mg_term else None,
+                        "sid": s_id,
+                        "type": None,
+                        "value": v("value"),
+                        "unit": iri_to_term(v("unit")) if v("unit") else None,
+                        "qualifier": v("qual"),
+                        "outcome": iri_to_term(v("outcome")) if v("outcome") else None,
+                        "label": v("eplabel"),
+                    }
+                    # One SPARQL endpoint can appear in several rows due to
+                    # optional joins. Merge complementary metadata and emit
+                    # each distinct MG/SID path rather than dropping repeats.
+                    previous = endpoint_metadata_seen.setdefault(ep_id, {})
+                    changed = ep_id not in seen_ep
+                    conflict_fields = set()
+                    for field in ("value", "unit", "qualifier", "outcome", "label"):
+                        value = endpoint_data.get(field)
+                        if value in (None, ""):
+                            continue
+                        if previous.get(field) not in (None, "") and previous[field] != value:
+                            conflict_fields.add(field)
+                        elif previous.get(field) in (None, ""):
+                            previous[field] = value
+                            changed = True
+                    endpoint_path = (ep_id, endpoint_data["mg_id"], endpoint_data["sid"])
+                    if endpoint_path not in endpoint_paths_seen:
+                        endpoint_paths_seen.add(endpoint_path)
+                        changed = True
+                    if conflict_fields:
+                        metadata_conflict_endpoints.add(ep_id)
+                        endpoint_data["source_metadata_conflict"] = True
+                        endpoint_data["source_metadata_conflict_fields"] = ",".join(sorted(conflict_fields))
+                        changed = True
+                    elif ep_id in metadata_conflict_endpoints:
+                        endpoint_data["source_metadata_conflict"] = True
+                    if changed:
                         seen_ep.add(ep_id)
-                        yield {"kind": "endpoint", "data": {
-                            "endpoint_id": ep_id,
-                            "endpoint_term": ep_term,
-                            "mg_id": _term_id(mg_term) if mg_term else None,
-                            "sid": s_id,
-                            "type": None,
-                            "value": v("value"),
-                            "unit": iri_to_term(v("unit")) if v("unit") else None,
-                            "qualifier": v("qual"),
-                            "outcome": iri_to_term(v("outcome")) if v("outcome") else None,
-                            "label": v("eplabel"),
-                        }}
+                        yield {"kind": "endpoint", "data": endpoint_data}
 
                 # Endpoint -> Reference
                 if getattr(flags, "include_endpoint_references", False):
@@ -1016,3 +1048,15 @@ SELECT DISTINCT ?mg WHERE {{
                             yield {"kind": "reference", "data": {"ref_id": ref_id, "ref_term": ref_term}}
                         if ep_term:
                             yield {"kind": "ep_reference", "data": {"endpoint_id": _term_id(ep_term), "ref_id": ref_id}}
+
+        yield {"kind": "retrieval_quality", "data": {
+            "source": "pubchem_sparql_mirror",
+            "requested_measuregroups": len(mgs),
+            "evidence_queries": evidence_queries,
+            "failed_chunks": failed_chunks,
+            "failed_measuregroups": failed_measuregroups,
+            "stopped_by_query_cap": early_stopped,
+            "endpoint_records_seen": len(seen_ep),
+            "endpoints_with_conflicting_source_metadata": len(metadata_conflict_endpoints),
+            "status": "partial" if failed_chunks or failed_measuregroups or early_stopped else "complete",
+        }}

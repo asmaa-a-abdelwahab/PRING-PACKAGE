@@ -296,6 +296,8 @@ def iter_graph_records(rows: Iterable[PubChemRow]) -> Iterator[Tuple[str, Dict]]
                 "qualifier": d.get("qualifier"),
                 "outcome_label": _first_nonempty(d, "label", "outcome"),
                 "score": d.get("score"),
+                "source_metadata_conflict": d.get("source_metadata_conflict"),
+                "source_metadata_conflict_fields": d.get("source_metadata_conflict_fields"),
                 "pubchem_uri": _first_nonempty(d, "endpoint_term", "pubchem_uri"),
             })
             sid = _as_int(d.get("sid"))

@@ -53,8 +53,9 @@ or `unknown`. They produce explicit lower and/or upper molar bounds. Given
 activity threshold `τ`:
 
 - an exact value or complete interval with upper bound `≤ τ` supports active;
-- a complete interval strictly above `τ` supports weak/negative only when
-  `--weak-activity-as-negative true`;
+- a complete interval strictly above `τ` supports a threshold-derived negative
+  only when `--weak-activity-as-negative true`; an explicitly source-declared
+  inactive with concordant numerical evidence remains negative under either setting;
 - a bound or range crossing `τ` is ambiguous;
 - `> τ` supports weak/negative, while `≥ τ` includes the active boundary and
   therefore abstains when its stored bound equals `τ`;
@@ -70,7 +71,7 @@ extrapolated values as exact.
 The policy identifier is:
 
 ```text
-pring-endpoint-activity-v3-endpoint-aware
+pring-endpoint-activity-v4-source-inactive-precedence
 ```
 
 Numeric threshold labeling is restricted to IC50, Ki, Kd, EC50, and AC50 and
@@ -99,6 +100,10 @@ probabilities:
 | `concordant_source_and_threshold` | Source outcome and numeric threshold decision agree. |
 | `conflicting` | Source and numeric evidence disagree, or source outcomes conflict; PRING abstains. |
 | `insufficient` / `policy_abstention` | Evidence cannot support the requested binary assignment. |
+
+The full source-vs-numeric precedence table and endpoint-specific target
+attribution gate are specified in
+[Scientific Label and Modeling Integrity](SCIENTIFIC_LABEL_AND_MODELING_INTEGRITY.md).
 
 At compound–target level, positive-only evidence produces label 1 and
 negative-only evidence produces label 0. A pair with both positive and negative

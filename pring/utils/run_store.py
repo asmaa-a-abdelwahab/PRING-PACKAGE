@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, Optional, Iterator
 import gc
 
 from pring import __version__
+from pring.utils.predictor_export import write_predictor_exports, classification_readiness
 from pring.transform.target_normalization import normalize_node_record
 from pring.transform.endpoint_normalization import (
     THRESHOLD_LABEL_ENDPOINT_TYPES,
@@ -27,7 +28,7 @@ from pring.transform.endpoint_normalization import (
 from pring.transform.metadata_normalization import normalize_metadata_node_record
 
 
-LABEL_POLICY_ID = "pring-endpoint-activity-v3-endpoint-aware"
+LABEL_POLICY_ID = "pring-endpoint-activity-v4-source-inactive-precedence"
 
 
 def _source_commit() -> Optional[str]:
@@ -418,6 +419,9 @@ class RunStore:
             "feature_completeness_report": feature_completeness_report,
             "cap_completeness_report": cap_completeness_report,
             "cyp450_gcn_readiness_report": cyp450_gcn_readiness_report,
+            "classification_readiness": (ml_summary.get("classification_readiness") or {}),
+            "attribution_exclusion_reasons": ml_summary.get("attribution_exclusion_reasons", {}),
+            "retrieval_quality": ml_summary.get("retrieval_quality", {}),
             "observed_compound_target_pairs": ml_summary.get("observed_compound_target_pairs"),
             "candidate_missing_compound_target_pairs": ml_summary.get("candidate_missing_compound_target_pairs"),
             "positive_compound_target_pairs": ml_summary.get("positive_compound_target_pairs"),
@@ -570,6 +574,7 @@ class RunStore:
         substance_to_compounds: dict[str, set[str]] = {}
         substance_to_sources: dict[str, set[str]] = {}
         mg_to_proteins: dict[str, set[str]] = {}
+        endpoint_to_proteins: dict[str, set[str]] = {}
         mg_to_organisms: dict[str, set[str]] = {}
         endpoint_to_refs: dict[str, set[str]] = {}
         compounds: set[str] = set()
@@ -650,6 +655,8 @@ class RunStore:
                     substance_to_sources.setdefault(start_ref, set()).add(end_ref)
                 elif schema_label in {"TESTED_ON", "HAS_PARTICIPANT"} and sl == "MeasureGrp" and el == "Protein":
                     mg_to_proteins.setdefault(start_ref, set()).add(end_ref)
+                elif schema_label in {"TESTED_ON", "HAS_PARTICIPANT", "HAS_TARGET", "MEASURES_TARGET"} and sl == "Endpoint" and el == "Protein":
+                    endpoint_to_proteins.setdefault(start_ref, set()).add(end_ref)
                 elif schema_label == "IN_ORGANISM" and sl == "MeasureGrp" and el == "Organism":
                     mg_to_organisms.setdefault(start_ref, set()).add(end_ref)
                 elif schema_label == "SUPPORTED_BY" and sl == "Endpoint" and el == "Reference":
@@ -829,30 +836,65 @@ class RunStore:
 
         if generate_interactions:
             interaction_support: dict[tuple[str, str], dict[str, set[str]]] = {}
-            for mg_ref, endpoint_refs in mg_to_endpoints.items():
-                protein_refs = mg_to_proteins.get(mg_ref, set())
-                if not protein_refs:
-                    continue
-                for endpoint_ref in endpoint_refs:
-                    compound_refs = set()
-                    for substance_ref in endpoint_to_substances.get(endpoint_ref, set()):
-                        compound_refs.update(substance_to_compounds.get(substance_ref, set()))
-                    if not compound_refs:
+            derived_attribution_exclusions: dict[str, int] = {}
+            uncertain_interaction_pairs: set[tuple[str, str]] = set()
+            for mg_ref, endpoint_refs in sorted(mg_to_endpoints.items()):
+                for endpoint_ref in sorted(endpoint_refs):
+                    assignment = _resolve_endpoint_attribution(
+                        endpoint_ref, mg_ref,
+                        endpoint_to_substances=endpoint_to_substances,
+                        substance_to_compounds=substance_to_compounds,
+                        mg_to_proteins=mg_to_proteins,
+                        endpoint_to_proteins=endpoint_to_proteins,
+                    )
+                    if not assignment["eligible"]:
+                        reason = assignment["reason"]
+                        derived_attribution_exclusions[reason] = derived_attribution_exclusions.get(reason, 0) + 1
+                        uncertain_interaction_pairs.update(
+                            (c, p) for c in assignment["candidate_compounds"]
+                            for p in assignment["candidate_proteins"]
+                        )
                         continue
-                    for compound_ref in compound_refs:
-                        for protein_ref in protein_refs:
-                            bucket = interaction_support.setdefault((compound_ref, protein_ref), {
-                                "endpoints": set(),
-                                "measuregroups": set(),
-                                "assays": set(),
-                                "references": set(),
-                                "organisms": set(),
-                            })
-                            bucket["endpoints"].add(endpoint_ref)
-                            bucket["measuregroups"].add(mg_ref)
-                            bucket["assays"].update(mg_to_aids.get(mg_ref, set()))
-                            bucket["references"].update(endpoint_to_refs.get(endpoint_ref, set()))
-                            bucket["organisms"].update(mg_to_organisms.get(mg_ref, set()))
+                    compound_ref, protein_ref = assignment["compound"], assignment["protein"]
+                    bucket = interaction_support.setdefault((compound_ref, protein_ref), {
+                        "endpoints": set(), "measuregroups": set(), "assays": set(),
+                        "references": set(), "organisms": set(),
+                    })
+                    bucket["endpoints"].add(endpoint_ref)
+                    bucket["measuregroups"].add(mg_ref)
+                    bucket["assays"].update(mg_to_aids.get(mg_ref, set()))
+                    bucket["references"].update(endpoint_to_refs.get(endpoint_ref, set()))
+                    bucket["organisms"].update(mg_to_organisms.get(mg_ref, set()))
+
+            # If one endpoint is explicitly ambiguous for a candidate pair,
+            # a separate definite endpoint must not quietly certify the pair.
+            # The full raw graph still records both paths for scientific review.
+            for disputed in uncertain_interaction_pairs:
+                interaction_support.pop(disputed, None)
+
+            valid_interaction_refs = {
+                _node_ref("Interaction", {"interaction_id": _stable_id(f"{c}|{p}", prefix="interaction")})
+                for c, p in interaction_support
+            }
+            invalidated_historical_interactions = 0
+            for interaction_ref, props in list(existing_node_props_by_ref.items()):
+                label, key = _parse_node_ref(interaction_ref)
+                if (label != "Interaction" or interaction_ref in valid_interaction_refs
+                    or props.get("created_by") != "PRING"):
+                    continue
+                # An older PRING release could have emitted this Interaction
+                # from a multi-target/compound cross product. Append an
+                # invalidation record while preserving JSONL provenance.
+                changed = {
+                    "interaction_id": key.get("interaction_id"),
+                    "label": "curated_unlabeled", "confidence": "attribution_not_verified",
+                    "supervision_eligible": False, "attribution_status": "invalidated_on_rematerialization",
+                    "invalidated_reason": "no_current_unique_endpoint_compound_target_attribution",
+                    "positive_endpoint_count": 0, "negative_endpoint_count": 0,
+                }
+                self.save_node({"label": "Interaction", "key": key, "props": changed})
+                existing_node_props_by_ref[interaction_ref] = _merge_nonempty(props, changed)
+                invalidated_historical_interactions += 1
 
             bindingdb_pair_refs: dict[tuple[str, str], set[str]] = {}
             for binding_ref in sorted(set(bindingdb_to_compounds) | set(bindingdb_to_proteins)):
@@ -904,8 +946,10 @@ class RunStore:
                     "measuregroup_count": len(support["measuregroups"]),
                     "assay_count": len(support["assays"]),
                     "reference_count": len(support["references"]),
-                    "aggregation_rule": "PubChem evidence path: Compound<-Substance<-Endpoint<-MeasureGrp->Protein; label inferred from normalized endpoint outcome/type",
+                    "aggregation_rule": "Endpoint attribution requires one compound and a single assayed protein or explicit endpoint target; labels from normalized endpoint decisions",
                     "created_by": "PRING",
+                    "supervision_eligible": True,
+                    "attribution_status": "unique_compound_and_target_verified",
                 }
                 existing_props = existing_node_props_by_ref.get(interaction_ref, {})
                 # Always append the current deterministic interaction record.
@@ -934,26 +978,8 @@ class RunStore:
                 for binding_ref in sorted(bindingdb_pair_refs.get((compound_ref, protein_ref), set())):
                     add_rel("VALIDATED_BY_BINDINGDB", interaction_ref, binding_ref, {"derived_by": "PRING", "source_path": "Interaction pair matched to BindingDB compound and target records"})
 
-        if generate_interactions:
-            expected_interaction_pairs = locals().get("expected_interaction_pairs", 0)
-            label_counts = locals().get("derived_interaction_label_counts", {})
-            numeric_endpoint_count = locals().get("numeric_endpoint_count", 0)
-            if expected_interaction_pairs and numeric_endpoint_count and not (
-                label_counts.get("curated_active", 0)
-                or label_counts.get("curated_inactive", 0)
-                or label_counts.get("curated_conflicting", 0)
-            ):
-                self._write_stage_marker("derived_schema", "failed", {
-                    "reason": "numeric endpoints exist but all derived interactions are unlabeled",
-                    "expected_interaction_pairs": expected_interaction_pairs,
-                    "numeric_endpoint_count": numeric_endpoint_count,
-                    "interaction_label_counts": label_counts,
-                })
-                raise RuntimeError(
-                    "Derived interaction label validation failed: numeric endpoints exist, "
-                    "but all interactions are curated_unlabeled. Check endpoint normalization/label rules."
-                )
-
+        # No interactions is a valid abstention when attribution is ambiguous.
+        # Publication/readiness gates must flag it, not turn abstention into labels.
         if guard is not None:
             guard.checkpoint("derived-schema:done", force=True)
         self._write_stage_marker("derived_schema", "complete", {
@@ -962,6 +988,8 @@ class RunStore:
             "expected_interaction_pairs": locals().get("expected_interaction_pairs", 0),
             "interaction_label_counts": locals().get("derived_interaction_label_counts", {}),
             "bindingdb_validated_interaction_pairs": len(locals().get("bindingdb_pair_refs", {})),
+            "attribution_exclusions": locals().get("derived_attribution_exclusions", {}),
+            "invalidated_historical_interactions": locals().get("invalidated_historical_interactions", 0),
         })
 
         return {
@@ -977,6 +1005,8 @@ class RunStore:
             "expected_interaction_pairs": locals().get("expected_interaction_pairs", 0),
             "interaction_label_counts": locals().get("derived_interaction_label_counts", {}),
             "bindingdb_validated_interaction_pairs": len(locals().get("bindingdb_pair_refs", {})),
+            "attribution_exclusions": locals().get("derived_attribution_exclusions", {}),
+            "invalidated_historical_interactions": locals().get("invalidated_historical_interactions", 0),
         }
 
     def materialize_csv_mirrors(
@@ -1091,10 +1121,11 @@ class RunStore:
         edge_rows: list[dict[str, Any]] = []
         evidence_pairs: dict[tuple[str, str], dict[str, Any]] = {}
         skipped_relationships_missing_nodes: dict[str, int] = {}
-        endpoint_to_substance: dict[str, str] = {}
-        substance_to_compound: dict[str, str] = {}
+        endpoint_to_substance: dict[str, set[str]] = {}
+        substance_to_compound: dict[str, set[str]] = {}
         mg_to_endpoints: dict[str, set[str]] = {}
         mg_to_proteins: dict[str, set[str]] = {}
+        endpoint_to_proteins: dict[str, set[str]] = {}
         mg_to_assays: dict[str, set[str]] = {}
         endpoint_to_refs: dict[str, set[str]] = {}
         endpoint_to_mgs: dict[str, set[str]] = {}
@@ -1208,6 +1239,7 @@ class RunStore:
                     substance_to_compound=substance_to_compound,
                     mg_to_endpoints=mg_to_endpoints,
                     mg_to_proteins=mg_to_proteins,
+                    endpoint_to_proteins=endpoint_to_proteins,
                 )
                 if schema_label in {"HAS_ENDPOINT", "HAS_OUTPUT"} and start_label_text == "MeasureGrp" and end_label_text == "Endpoint":
                     endpoint_to_mgs.setdefault(end_ref, set()).add(start_ref)
@@ -1276,46 +1308,65 @@ class RunStore:
             substance_to_compound=substance_to_compound,
             endpoint_to_mgs=endpoint_to_mgs,
             mg_to_proteins=mg_to_proteins,
+            endpoint_to_proteins=endpoint_to_proteins,
         )
 
-        for mg_idx, (mg_ref, endpoint_refs) in enumerate(mg_to_endpoints.items(), start=1):
+        attribution_exclusions: list[dict[str, Any]] = []
+        attribution_excluded_pair_keys: set[tuple[str, str]] = set()
+        for mg_idx, (mg_ref, endpoint_refs) in enumerate(sorted(mg_to_endpoints.items()), start=1):
             if guard is not None and mg_idx % 100 == 0:
                 guard.checkpoint(f"ml:evidence-pairs:{mg_idx}", force=True)
-            for endpoint_ref in endpoint_refs:
-                substance_ref = endpoint_to_substance.get(endpoint_ref)
-                compound_ref = substance_to_compound.get(substance_ref or "")
-                if not compound_ref:
+            for endpoint_ref in sorted(endpoint_refs):
+                assignment = _resolve_endpoint_attribution(
+                    endpoint_ref, mg_ref,
+                    endpoint_to_substances=endpoint_to_substance,
+                    substance_to_compounds=substance_to_compound,
+                    mg_to_proteins=mg_to_proteins,
+                    endpoint_to_proteins=endpoint_to_proteins,
+                )
+                if not assignment["eligible"]:
+                    # All possible cross products are uncertain, not "unknown":
+                    # they must not become negative samples or candidate scores.
+                    attribution_excluded_pair_keys.update(
+                        (c, p) for c in assignment["candidate_compounds"]
+                        for p in assignment["candidate_proteins"]
+                    )
+                    attribution_exclusions.append({
+                        "endpoint_ref": endpoint_ref, "measuregroup_ref": mg_ref,
+                        "reason": assignment["reason"],
+                        "substance_refs": " | ".join(sorted(assignment["substances"])),
+                        "candidate_compound_refs": " | ".join(sorted(assignment["candidate_compounds"])),
+                        "candidate_protein_refs": " | ".join(sorted(assignment["candidate_proteins"])),
+                        "source_measurements_preserved_in_graph": True,
+                    })
                     continue
+                compound_ref, protein_ref = assignment["compound"], assignment["protein"]
                 endpoint_label = _endpoint_supervision_label(
                     node_records_by_ref.get(endpoint_ref, {}),
                     activity_threshold_um=activity_threshold_um,
                     weak_activity_as_negative=weak_activity_as_negative,
                 )
-                for protein_ref in mg_to_proteins.get(mg_ref, set()):
-                    key = (compound_ref, protein_ref)
-                    rec = evidence_pairs.setdefault(key, {
-                        "compound_node_ref": compound_ref,
-                        "protein_node_ref": protein_ref,
-                        "compound_node_id": node_id_by_ref.get(compound_ref, ""),
-                        "protein_node_id": node_id_by_ref.get(protein_ref, ""),
-                        "evidence_measuregroups": set(),
-                        "evidence_endpoints": set(),
-                        "positive_endpoints": set(),
-                        "negative_endpoints": set(),
-                        "ambiguous_endpoints": set(),
-                        "evidence_assays": set(),
-                        "evidence_references": set(),
-                    })
-                    rec["evidence_measuregroups"].add(mg_ref)
-                    rec["evidence_endpoints"].add(endpoint_ref)
-                    rec["evidence_assays"].update(mg_to_assays.get(mg_ref, set()))
-                    rec["evidence_references"].update(endpoint_to_refs.get(endpoint_ref, set()))
-                    if endpoint_label == 1:
-                        rec["positive_endpoints"].add(endpoint_ref)
-                    elif endpoint_label == 0:
-                        rec["negative_endpoints"].add(endpoint_ref)
-                    else:
-                        rec["ambiguous_endpoints"].add(endpoint_ref)
+                key = (compound_ref, protein_ref)
+                rec = evidence_pairs.setdefault(key, {
+                    "compound_node_ref": compound_ref,
+                    "protein_node_ref": protein_ref,
+                    "compound_node_id": node_id_by_ref.get(compound_ref, ""),
+                    "protein_node_id": node_id_by_ref.get(protein_ref, ""),
+                    "evidence_measuregroups": set(), "evidence_endpoints": set(),
+                    "positive_endpoints": set(), "negative_endpoints": set(),
+                    "ambiguous_endpoints": set(), "evidence_assays": set(),
+                    "evidence_references": set(),
+                })
+                rec["evidence_measuregroups"].add(mg_ref)
+                rec["evidence_endpoints"].add(endpoint_ref)
+                rec["evidence_assays"].update(mg_to_assays.get(mg_ref, set()))
+                rec["evidence_references"].update(endpoint_to_refs.get(endpoint_ref, set()))
+                if endpoint_label == 1:
+                    rec["positive_endpoints"].add(endpoint_ref)
+                elif endpoint_label == 0:
+                    rec["negative_endpoints"].add(endpoint_ref)
+                else:
+                    rec["ambiguous_endpoints"].add(endpoint_ref)
 
         node_mapping_rows = [
             {"node_id": node_id, "node_ref": ref, "label": node_ref_by_key.get(ref, "")}
@@ -1382,6 +1433,9 @@ class RunStore:
                 "negative_endpoint_count": neg_n,
                 "ambiguous_endpoint_count": amb_n,
             }
+            if pair_key in attribution_excluded_pair_keys:
+                ambiguous_pair_keys.add(pair_key)
+                continue
             if pos_n > 0 and neg_n == 0:
                 positive_pair_keys.add(pair_key)
                 pair_rows.append({**base_row, "label": 1, "label_rule": "positive endpoint evidence only"})
@@ -1420,7 +1474,7 @@ class RunStore:
             if guard is not None and c_idx % 100 == 0:
                 guard.checkpoint(f"ml:unknown-candidates:{c_idx}", force=True)
             for p in protein_refs:
-                if (c, p) not in observed_pair_keys:
+                if (c, p) not in observed_pair_keys and (c, p) not in attribution_excluded_pair_keys:
                     unknown_candidates.append((c, p))
         rng = random.Random(13)
         rng.shuffle(unknown_candidates)
@@ -1509,7 +1563,14 @@ class RunStore:
             proteins = interaction_to_proteins.get(interaction_ref, set())
             if any((c, p) in heldout_pair_keys for c in compounds for p in proteins):
                 heldout_interaction_refs.add(interaction_ref)
-        heldout_evidence_nodes = heldout_interaction_refs | heldout_endpoint_refs | heldout_measuregroup_refs
+        invalidated_interaction_refs = {
+            ref for ref, rec in node_records_by_ref.items()
+            if rec.get("label") == "Interaction"
+            and (str(rec.get("props_attribution_status") or "") == "invalidated_on_rematerialization"
+                 or str(rec.get("props_supervision_eligible") or "").lower() == "false")
+        }
+        heldout_evidence_nodes = (heldout_interaction_refs | heldout_endpoint_refs |
+                                 heldout_measuregroup_refs | invalidated_interaction_refs)
         heldout_compound_refs = {
             compound_ref for compound_ref, _protein_ref in heldout_pair_keys
         }
@@ -1537,6 +1598,13 @@ class RunStore:
         if guard is not None:
             guard.checkpoint("ml:features:before", force=True)
         compound_feature_rows = _build_compound_feature_rows(node_records_by_ref, node_id_by_ref, compound_similarity_degree=compound_similarity_degree)
+        # Raw feature/audit table retains whole-catalog graph descriptors.
+        # Inductive model matrices must not use degree/neighbor presence known
+        # only after the held-out compound enters the full similarity catalog.
+        compound_inductive_rows = [
+            {k: v for k, v in row.items() if k not in {"similarity_degree", "has_similarity_neighbors"}}
+            for row in compound_feature_rows
+        ]
         if guard is not None:
             guard.checkpoint("ml:features:compound", force=True)
         protein_feature_rows = _build_protein_feature_rows(node_records_by_ref, node_id_by_ref, protein_annotation_maps=protein_annotation_maps)
@@ -1565,7 +1633,7 @@ class RunStore:
         normalization_summary = {
             "compound": _write_normalized_feature_table(
                 self.ml_dir / "node_features_compound_normalized.csv",
-                compound_feature_rows,
+                compound_inductive_rows,
                 id_columns={"node_id", "node_ref", "cid", "preferred_name"},
                 fit_node_refs=train_compound_refs,
             ),
@@ -1591,7 +1659,7 @@ class RunStore:
         model_matrix_summary = {
             "compound": _write_model_matrix_feature_table(
                 self.ml_dir / "node_features_compound_model_matrix.csv",
-                compound_feature_rows,
+                compound_inductive_rows,
                 id_columns={"node_id", "node_ref", "cid", "preferred_name"},
                 fit_node_refs=train_compound_refs,
             ),
@@ -1617,7 +1685,7 @@ class RunStore:
         tensor_summary = {
             "compound": _write_strict_tensor_feature_table(
                 self.ml_dir / "node_features_compound_tensor.csv",
-                compound_feature_rows,
+                compound_inductive_rows,
                 id_columns={"node_id", "node_ref", "cid", "preferred_name"},
                 fit_node_refs=train_compound_refs,
             ),
@@ -1664,7 +1732,30 @@ class RunStore:
         _write_rows_csv(self.ml_dir / "candidate_missing_pairs_all_materialized_compounds.csv", all_materialized_candidate_rows, columns=ML_CANDIDATE_COLUMNS)
         _write_rows_csv(self.ml_dir / "candidate_missing_pairs_observed_compounds_only.csv", observed_compound_candidate_rows, columns=ML_CANDIDATE_COLUMNS)
         _write_rows_csv(self.ml_dir / "compound_target_training_pairs.csv", training_pair_rows, columns=ML_PAIR_COLUMNS)
+        _write_rows_csv(self.ml_dir / "attribution_exclusions.csv", attribution_exclusions,
+                        columns=["endpoint_ref", "measuregroup_ref", "reason", "substance_refs",
+                                 "candidate_compound_refs", "candidate_protein_refs",
+                                 "source_measurements_preserved_in_graph"])
         _write_rows_csv(self.ml_dir / "compound_target_link_prediction_pairs.csv", link_prediction_pair_rows, columns=_columns(link_prediction_pair_rows) or list(dict.fromkeys(ML_PAIR_COLUMNS + ML_NEGATIVE_COLUMNS + ML_CANDIDATE_COLUMNS)))
+
+        predictor_manifest = write_predictor_exports(
+            self.ml_dir,
+            compound_feature_rows=compound_feature_rows,
+            protein_feature_rows=protein_feature_rows,
+            training_pair_rows=training_pair_rows,
+            candidate_rows=candidate_rows,
+        )
+        classification_report = classification_readiness(
+            training_pair_rows=training_pair_rows,
+            protein_feature_rows=protein_feature_rows,
+            predictor_manifest=predictor_manifest,
+            train_edge_rows=edge_index_train_only_rows,
+            heldout_compound_refs=heldout_compound_refs,
+            heldout_evidence_nodes=heldout_evidence_nodes,
+        )
+        (self.ml_dir / "classification_readiness.json").write_text(
+            json.dumps(classification_report, indent=2, sort_keys=True), encoding="utf-8"
+        )
 
         pyg_export_summary = _write_pyg_export(
             self.ml_dir / "pyg_export",
@@ -1698,6 +1789,11 @@ class RunStore:
             candidate_rows=candidate_rows,
             link_prediction_pair_rows=link_prediction_pair_rows,
         )
+        ml_feature_export_summary["inductive_compound_tensor_excluded_raw_columns"] = [
+            "similarity_degree", "has_similarity_neighbors"
+        ]
+        ml_feature_export_summary["predictor_export"] = predictor_manifest
+        ml_feature_export_summary["classification_readiness"] = classification_report
         ml_feature_export_summary["normalization"] = normalization_summary
         ml_feature_export_summary["model_matrices"] = model_matrix_summary
         ml_feature_export_summary["strict_numeric_tensors"] = tensor_summary
@@ -1729,6 +1825,7 @@ class RunStore:
             "removed_holdout_edge_file": "edge_index_holdout_removed_edges.csv",
             "heldout_pair_count": len(heldout_pair_keys),
             "heldout_interaction_nodes": len(heldout_interaction_refs),
+            "invalidated_historical_interaction_nodes_removed_from_training_graph": len(invalidated_interaction_refs),
             "heldout_endpoint_nodes": len(heldout_endpoint_refs),
             "heldout_measuregroup_nodes": len(heldout_measuregroup_refs),
             "heldout_compound_nodes": len(heldout_compound_refs),
@@ -1758,6 +1855,8 @@ class RunStore:
         # artifacts now so Stage 3 remains a self-contained, reproducible input.
         stage3_dir = self.ml_dir / "modeling" / "stage3_heterogeneous_gnn"
         late_stage3_files = [
+            "predictor_feature_manifest.json",
+            "classification_readiness.json",
             "normalization_stats.json",
             "modeling_readiness_manifest.json",
             "gcn_case_study_report.json",
@@ -1796,6 +1895,11 @@ class RunStore:
             stage3_dir / "modeling_readiness_manifest.json",
         )
 
+        retrieval_rows = list(_read_jsonl(self.rows_dir / "retrieval_quality.jsonl"))
+        retrieval_quality = dict(retrieval_rows[-1].get("data") or {}) if retrieval_rows else {
+            "status": "not_recorded", "source": "not_recorded"
+        }
+        summary["retrieval_quality"] = retrieval_quality
         summary["label_config"] = {
             "label_policy_id": LABEL_POLICY_ID,
             "activity_threshold_um": activity_threshold_um,
@@ -1822,9 +1926,22 @@ class RunStore:
             "candidate_missing_pairs_observed_compounds_only": len(observed_compound_candidate_rows),
             "total_unobserved_compound_target_pairs": len(unknown_candidates),
             "ambiguous_or_unlabeled_observed_pairs": len(ambiguous_pair_keys),
+            "attribution_excluded_endpoint_measuregroups": len(attribution_exclusions),
+            "attribution_excluded_candidate_pairs": len(attribution_excluded_pair_keys),
+            "attribution_exclusion_reasons": {
+                reason: sum(1 for row in attribution_exclusions if row["reason"] == reason)
+                for reason in sorted({row["reason"] for row in attribution_exclusions})
+            },
             "observed_compound_target_pairs": len(observed_pair_keys),
             "training_pair_records": len(training_pair_rows),
             "link_prediction_pair_records": len(link_prediction_pair_rows),
+            "classification_readiness": classification_report,
+            "retrieval_quality": retrieval_quality,
+            "predictor_export": {
+                "fingerprint_block_included": predictor_manifest["fingerprint_block_included"],
+                "compounds_with_verified_morgan": predictor_manifest["compounds_with_verified_morgan"],
+                "compounds_in_scope": predictor_manifest["compounds_in_scope"],
+            },
             "textmine_pair_features": len(textmine_pair_features),
             "bindingdb_pair_features": len(bindingdb_pair_features),
             "skipped_relationships_missing_nodes": skipped_relationships_missing_nodes,
@@ -2088,8 +2205,20 @@ def _cyp450_gcn_readiness_report(
     if schema_alignment_report.get("status") != "evaluated":
         warnings.append("schema_alignment_not_evaluated")
 
-    pipeline_validation_ready = not blockers and int(ml_summary.get("training_pair_records") or 0) > 0
-    final_ready = pipeline_validation_ready and not warnings
+    retrieval_quality = ml_summary.get("retrieval_quality") or {}
+    if retrieval_quality.get("status") == "partial":
+        blockers.append("source_evidence_retrieval_incomplete")
+    elif retrieval_quality.get("status") == "not_recorded":
+        warnings.append("retrieval_completeness_not_recorded_for_this_extractor")
+    task_readiness = (ml_summary.get("classification_readiness") or {})
+    if not task_readiness.get("ready_for_supervised_binary_classification"):
+        blockers.append("per_cyp_supervised_classification_readiness_failed")
+    if int(ml_summary.get("attribution_excluded_endpoint_measuregroups") or 0):
+        warnings.append("endpoint_measuregroups_excluded_due_to_ambiguous_compound_or_target_attribution")
+    pipeline_validation_ready = int(ml_summary.get("training_pair_records") or 0) > 0 and not any(
+        reason in blockers for reason in ("missing_compound_or_protein_nodes", "missing_interaction_backbone_edges")
+    )
+    final_ready = not blockers and not warnings
     status = "ready_for_final_modeling" if final_ready else ("ready_for_pipeline_validation" if pipeline_validation_ready else "not_ready")
     return {
         "status": status,
@@ -2097,6 +2226,9 @@ def _cyp450_gcn_readiness_report(
         "final_modeling_ready": final_ready,
         "blockers": blockers,
         "warnings": warnings,
+        "classification_readiness": task_readiness,
+        "attribution_exclusion_reasons": ml_summary.get("attribution_exclusion_reasons", {}),
+        "retrieval_quality": retrieval_quality,
         "minimum_expected_layers": {
             "compound_nodes": int(unique_node_counts.get("Compound", 0)),
             "protein_nodes": int(unique_node_counts.get("Protein", 0)),
@@ -4021,6 +4153,57 @@ def _node_ref(label: Any, key: dict[str, Any]) -> str:
     return f"{label_text}|" + "|".join(parts)
 
 
+
+def _resolve_endpoint_attribution(
+    endpoint_ref: str,
+    measuregroup_ref: str,
+    *,
+    endpoint_to_substances: dict[str, set[str]],
+    substance_to_compounds: dict[str, set[str]],
+    mg_to_proteins: dict[str, set[str]],
+    endpoint_to_proteins: Optional[dict[str, set[str]]] = None,
+) -> dict[str, Any]:
+    """Resolve one measurement to exactly one chemical and one assayed protein.
+
+    A measure group may contain multiple participating proteins, but that is not
+    evidence that its endpoint measured each protein individually. Only a
+    single group protein or an explicit Endpoint -> Protein relationship can
+    establish a target. Multi-compound/multi-substance paths must converge on
+    exactly one chemical. All rejected candidates remain available for audit.
+    """
+    substances = set(endpoint_to_substances.get(endpoint_ref, set()))
+    compound_sets = [set(substance_to_compounds.get(sub, set())) for sub in substances]
+    compounds = set().union(*compound_sets) if compound_sets else set()
+    group_proteins = set(mg_to_proteins.get(measuregroup_ref, set()))
+    explicit_proteins = set((endpoint_to_proteins or {}).get(endpoint_ref, set()))
+    proteins = explicit_proteins if explicit_proteins else group_proteins
+    reason = "unique_compound_and_single_measuregroup_target"
+    if not substances:
+        reason = "endpoint_missing_substance"
+    elif any(not mapped for mapped in compound_sets):
+        reason = "substance_missing_compound_mapping"
+    elif len(compounds) != 1:
+        reason = "ambiguous_substance_to_compound_mapping"
+    elif explicit_proteins and group_proteins and not explicit_proteins <= group_proteins:
+        reason = "endpoint_target_not_in_measuregroup"
+    elif not proteins:
+        reason = "no_protein_target"
+    elif len(proteins) != 1:
+        reason = "ambiguous_measuregroup_target_without_endpoint_attribution" if not explicit_proteins else "ambiguous_endpoint_specific_target"
+    elif explicit_proteins:
+        reason = "explicit_endpoint_specific_target"
+    return {
+        "eligible": reason in {"unique_compound_and_single_measuregroup_target", "explicit_endpoint_specific_target"},
+        "reason": reason,
+        "substances": substances,
+        "candidate_compounds": compounds,
+        "candidate_proteins": proteins,
+        "compound": next(iter(compounds)) if len(compounds) == 1 else None,
+        "protein": next(iter(proteins)) if len(proteins) == 1 else None,
+        "target_basis": "endpoint_explicit" if explicit_proteins else "measuregroup_unique",
+    }
+
+
 def _collect_interaction_paths(
     *,
     schema_label: str,
@@ -4028,19 +4211,23 @@ def _collect_interaction_paths(
     start_label: str,
     end_ref: str,
     end_label: str,
-    endpoint_to_substance: dict[str, str],
-    substance_to_compound: dict[str, str],
+    endpoint_to_substance: dict[str, set[str]],
+    substance_to_compound: dict[str, set[str]],
     mg_to_endpoints: dict[str, set[str]],
     mg_to_proteins: dict[str, set[str]],
+    endpoint_to_proteins: Optional[dict[str, set[str]]] = None,
 ) -> None:
     if schema_label in {"ABOUT_SUBSTANCE", "IS_ABOUT"} and start_label == "Endpoint" and end_label == "Substance":
-        endpoint_to_substance[start_ref] = end_ref
+        endpoint_to_substance.setdefault(start_ref, set()).add(end_ref)
     elif schema_label == "STANDARDIZED_TO" and start_label == "Substance" and end_label == "Compound":
-        substance_to_compound[start_ref] = end_ref
+        substance_to_compound.setdefault(start_ref, set()).add(end_ref)
     elif schema_label in {"HAS_ENDPOINT", "HAS_OUTPUT"} and start_label == "MeasureGrp" and end_label == "Endpoint":
         mg_to_endpoints.setdefault(start_ref, set()).add(end_ref)
     elif schema_label in {"TESTED_ON", "HAS_PARTICIPANT"} and start_label == "MeasureGrp" and end_label == "Protein":
         mg_to_proteins.setdefault(start_ref, set()).add(end_ref)
+    elif schema_label in {"TESTED_ON", "HAS_PARTICIPANT", "HAS_TARGET", "MEASURES_TARGET"} and start_label == "Endpoint" and end_label == "Protein":
+        if endpoint_to_proteins is not None:
+            endpoint_to_proteins.setdefault(start_ref, set()).add(end_ref)
 
 
 def _sanitize_filename(s: str) -> str:
@@ -4108,6 +4295,9 @@ def _endpoint_supervision_decision(
             if key in endpoint_record and endpoint_record.get(key) not in (None, "", [], {}):
                 return endpoint_record.get(key)
         return None
+
+    if _truthy(g("props_source_metadata_conflict", "source_metadata_conflict")):
+        return result(None, "conflicting_source_metadata_for_same_endpoint", "source_metadata", "conflicting")
 
     # Prefer already-materialized supervised labels when present.  Several QA
     # and load-run paths read merged/flattened Endpoint rows that already carry
@@ -4265,12 +4455,15 @@ def _endpoint_supervision_decision(
                 return result(None, "numeric_active_conflicts_with_source_inactive", "numeric_and_source_evidence", "conflicting", endpoint_type=endpoint_type)
             reliability = "concordant_source_and_threshold" if explicit_active else "threshold_supported"
             return result(1, "complete_interval_at_or_below_threshold", "numeric_endpoint_threshold", reliability, endpoint_type=endpoint_type)
-        if negative_supported and weak_activity_as_negative:
+        if negative_supported:
             if explicit_active:
                 return result(None, "numeric_weak_conflicts_with_source_active", "numeric_and_source_evidence", "conflicting", endpoint_type=endpoint_type)
-            reliability = "concordant_source_and_threshold" if explicit_inactive else "threshold_supported"
-            return result(0, "complete_interval_strictly_above_threshold", "numeric_endpoint_threshold", reliability, endpoint_type=endpoint_type)
-        if negative_supported and not weak_activity_as_negative:
+            if explicit_inactive:
+                # Explicit source inactives are negative independently of the
+                # optional rule that relabels weak numerical evidence.
+                return result(0, "source_inactive_concordant_with_weak_interval", "numeric_and_source_evidence", "concordant_source_and_threshold", endpoint_type=endpoint_type)
+            if weak_activity_as_negative:
+                return result(0, "complete_interval_strictly_above_threshold", "numeric_endpoint_threshold", "threshold_supported", endpoint_type=endpoint_type)
             return result(None, "weak_numeric_activity_not_configured_as_negative", "numeric_endpoint_threshold", "policy_abstention", endpoint_type=endpoint_type)
         return result(None, "measurement_interval_crosses_activity_threshold", "numeric_endpoint_threshold", "insufficient", endpoint_type=endpoint_type)
 
@@ -4521,10 +4714,11 @@ def _build_bindingdb_pair_features(
     bindingdb_to_compounds: dict[str, set[str]],
     bindingdb_to_proteins: dict[str, set[str]],
     bindingdb_to_endpoints: dict[str, set[str]],
-    endpoint_to_substance: dict[str, str],
-    substance_to_compound: dict[str, str],
+    endpoint_to_substance: dict[str, set[str]],
+    substance_to_compound: dict[str, set[str]],
     endpoint_to_mgs: dict[str, set[str]],
     mg_to_proteins: dict[str, set[str]],
+    endpoint_to_proteins: Optional[dict[str, set[str]]] = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
     pair_to_refs: dict[tuple[str, str], set[str]] = {}
 
@@ -4539,11 +4733,16 @@ def _build_bindingdb_pair_features(
 
     for binding_ref, endpoint_refs in bindingdb_to_endpoints.items():
         for endpoint_ref in endpoint_refs:
-            substance_ref = endpoint_to_substance.get(endpoint_ref, "")
-            compound_ref = substance_to_compound.get(substance_ref, "")
             for mg_ref in endpoint_to_mgs.get(endpoint_ref, set()):
-                for protein_ref in mg_to_proteins.get(mg_ref, set()):
-                    add_pair(compound_ref, protein_ref, binding_ref)
+                assignment = _resolve_endpoint_attribution(
+                    endpoint_ref, mg_ref,
+                    endpoint_to_substances=endpoint_to_substance,
+                    substance_to_compounds=substance_to_compound,
+                    mg_to_proteins=mg_to_proteins,
+                    endpoint_to_proteins=endpoint_to_proteins,
+                )
+                if assignment["eligible"]:
+                    add_pair(assignment["compound"], assignment["protein"], binding_ref)
 
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for pair, refs in sorted(pair_to_refs.items()):
@@ -4630,8 +4829,16 @@ def _build_compound_feature_rows(
                 side = node_records_by_ref.get(side_ref, {})
                 if side:
                     break
+            method = str(side.get("props_fingerprint_method") or "")
+            available = _truthy(side.get("props_fingerprint_available"))
             for k, v in side.items():
                 if k.startswith("props_") and k not in {"props_synonyms", "props_raw_neighbors"}:
+                    # Older runs sometimes put hashed-SMILES fallback values in
+                    # Morgan fp_* columns. Retain their method for audit, but
+                    # never import those bits into any numeric feature space.
+                    if side_label == "MolGraph" and re.fullmatch(r"props_fp_\d+", k):
+                        if method != "rdkit_morgan_radius2" or not available:
+                            continue
                     out[f"{side_label.lower()}_{k[6:]}"] = v
         rows.append(out)
     return rows

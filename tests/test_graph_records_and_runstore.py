@@ -132,7 +132,8 @@ def test_runstore_exports_train_only_edge_index_and_normalized_features(tmp_path
             / "modeling_stage_manifest.json"
         ).read_text(encoding="utf-8")
     )
-    assert stage_manifest["label_policy_id"] == "pring-endpoint-activity-v3-endpoint-aware"
+    from pring.utils.run_store import LABEL_POLICY_ID
+    assert stage_manifest["label_policy_id"] == LABEL_POLICY_ID
     assert stage_manifest["split_registry_row_count"] == 2
     assert len(stage_manifest["content_hashes"]["training_pairs_sha256"]) == 64
 
